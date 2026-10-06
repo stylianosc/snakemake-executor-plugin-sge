@@ -747,3 +747,44 @@ def test_fragmentation_three_steps_downstream_reaches_the_root():
             assert hold_ad is not None and hold_jid == [], (rule, sub_start, sub_end, hold_jid)
             assert_sge_would_accept(sim, sub_start, sub_end, hold_ad, hold_jid)
             assert_no_dependency_dropped(sim, rule, sub_start, sub_end, hold_ad, hold_jid)
+
+
+def test_cut_at_the_top_travels_down_through_several_levels():
+    """The opposite direction of the tests above: ``root`` only has to run for part of the cohort (subjects 4-5
+    already have its output), so it is submitted as two arrays, 1-3 and 6-8. Every rule below it, over all eight
+    subjects, must be cut at the same places, level after level, and keep a per-task hold wherever an upstream job
+    exists. Subjects 4-5 have no upstream job to hold on at the first level and must not get a stale hold."""
+    rule_deps = {
+        "root": [],
+        "mid_a": ["root"],
+        "mid_b": ["mid_a"],
+        "sink": ["mid_b"],
+    }
+    subjects = [f"sub{i:02d}" for i in range(1, 9)]
+    alls = set(subjects)
+    needed = {
+        "root": alls - {"sub04", "sub05"},          # 1-3 and 6-8
+        "mid_a": set(alls),
+        "mid_b": set(alls),
+        "sink": set(alls),
+    }
+    # Subjects 4-5 are in the graph for root (a satisfied dependency) but are not submitted.
+    sim = Simulator(subjects, rule_deps, needed, dag_only={"root": {"sub04", "sub05"}})
+    root = sim.submit_rule("root")
+    assert [(a, b) for a, b, _, _ in root] == [(1, 3), (6, 8)]
+
+    mid_a = sim.submit_rule("mid_a")
+    assert [(a, b) for a, b, _, _ in mid_a] == [(1, 3), (4, 5), (6, 8)]
+    for sub_start, sub_end, hold_ad, hold_jid in mid_a:
+        assert_sge_would_accept(sim, sub_start, sub_end, hold_ad, hold_jid)
+        assert_no_dependency_dropped(sim, "mid_a", sub_start, sub_end, hold_ad, hold_jid)
+        assert hold_jid == []
+        assert (hold_ad is None) == ((sub_start, sub_end) == (4, 5)), (sub_start, sub_end, hold_ad)
+
+    for rule in ("mid_b", "sink"):
+        submitted = sim.submit_rule(rule)
+        assert [(a, b) for a, b, _, _ in submitted] == [(1, 3), (4, 5), (6, 8)], rule
+        for sub_start, sub_end, hold_ad, hold_jid in submitted:
+            assert hold_ad is not None and hold_jid == [], (rule, sub_start, sub_end, hold_jid)
+            assert_sge_would_accept(sim, sub_start, sub_end, hold_ad, hold_jid)
+            assert_no_dependency_dropped(sim, rule, sub_start, sub_end, hold_ad, hold_jid)
