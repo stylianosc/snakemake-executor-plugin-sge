@@ -788,3 +788,37 @@ def test_cut_at_the_top_travels_down_through_several_levels():
             assert hold_ad is not None and hold_jid == [], (rule, sub_start, sub_end, hold_jid)
             assert_sge_would_accept(sim, sub_start, sub_end, hold_ad, hold_jid)
             assert_no_dependency_dropped(sim, rule, sub_start, sub_end, hold_ad, hold_jid)
+
+
+def test_cut_caused_by_one_input_reaches_the_other_input_of_a_fan_in():
+    """A rule with two inputs: ``sink`` waits on ``left`` and ``right``. ``left`` is cut into fragments because its own
+    upstream (``top``) only ran for part of the cohort. ``sink`` is then cut at the same places, and each fragment can
+    only hold per-task on an array with exactly its range. ``right`` has no upstream and the same consumer for every
+    subject, so nothing so far has cut it: every ``sink`` fragment then falls back to a whole-array hold on ``right``.
+    ``right`` has to be cut where ``sink`` will be cut, although nothing below or above ``right`` requires it."""
+    rule_deps = {
+        "top": [],
+        "left": ["top"],
+        "right": [],
+        "sink": ["left", "right"],
+    }
+    subjects = [f"sub{i:02d}" for i in range(1, 9)]
+    alls = set(subjects)
+    needed = {
+        "top": alls - {"sub04", "sub05"},       # 1-3 and 6-8
+        "left": set(alls),                      # cut by top: 1-3, 4-5, 6-8
+        "right": set(alls),                     # nothing cuts it
+        "sink": set(alls),
+    }
+    sim = Simulator(subjects, rule_deps, needed, dag_only={"top": {"sub04", "sub05"}})
+    for rule in ("top", "right", "left"):
+        sim.submit_rule(rule)
+    sink = sim.submit_rule("sink")
+    assert [(a, b) for a, b, _, _ in sink] == [(1, 3), (4, 5), (6, 8)]
+    for sub_start, sub_end, hold_ad, hold_jid in sink:
+        assert hold_jid == [], (
+            f"sink {sub_start}-{sub_end} holds on whole arrays {hold_jid}: it waits for every task of the array, "
+            f"not only its own"
+        )
+        assert_sge_would_accept(sim, sub_start, sub_end, hold_ad, hold_jid)
+        assert_no_dependency_dropped(sim, "sink", sub_start, sub_end, hold_ad, hold_jid)
