@@ -772,6 +772,7 @@ class Executor(RemoteExecutor):
         """
         result: List[Tuple[int, int, List[int]]] = []
         signature_memo: dict = {}
+        upstream_memo: dict = {}
         for (_, _, idxs) in contiguous_ranges:
             current_key: Optional[frozenset] = None
             current_run: List[int] = []
@@ -803,7 +804,7 @@ class Executor(RemoteExecutor):
                 # every downstream fragment fell back to a whole-array hold
                 # (EPAD metrics_gif, 2026-09-30: 53 sessions waited on the one
                 # slowest TRACULA session).
-                key = self._downstream_signature(job, signature_memo)
+                key = self._downstream_signature(job, signature_memo, upstream_memo)
                 if key != current_key:
                     if current_run:
                         result.append((current_run[0], current_run[-1], current_run))
@@ -815,18 +816,25 @@ class Executor(RemoteExecutor):
                 result.append((current_run[0], current_run[-1], current_run))
         return result
 
-    def _downstream_signature(self, job, memo: dict) -> frozenset:
+    def _downstream_signature(self, job, memo: dict, upstream_memo: dict) -> frozenset:
         """What every consumer of ``job``, and every consumer of those, will need from this subject.
 
-        One element per direct consumer: ``(rule name, rules that consumer will wait on, the consumer's own
-        signature)``. Only dependencies that will actually be submitted count (see ``_will_be_submitted``).
+        One element per direct consumer: ``(rule name, rules that consumer will wait on, how all the consumer's
+        inputs came about, the consumer's own signature)``. Only dependencies that will actually be submitted count
+        (see ``_will_be_submitted``).
 
-        The signature is recursive on purpose. A downstream array is cut into fragments wherever ITS consumers
-        differ, and each fragment can only use a per-task ``-hold_jid_ad`` on an upstream array with exactly the
-        same range. If an upstream rule looked only at its direct consumers, a fragmentation that starts two or
-        more rules further down would never reach it: the upstream stays one wide array, every fragment of the
-        rule below it is a sub-range of that array, and all of them fall back to a whole-array ``-hold_jid``
-        (EPAD, 2026-10-01: tract QC fragments waited for the slowest TRACULA session of the cohort).
+        The signature is recursive on purpose, in two directions:
+
+        * Downwards. A downstream array is cut into fragments wherever ITS consumers differ, and each fragment can
+          only use a per-task ``-hold_jid_ad`` on an upstream array with exactly the same range. If an upstream rule
+          looked only at its direct consumers, a fragmentation that starts two or more rules further down would
+          never reach it: the upstream stays one wide array, every fragment of the rule below it is a sub-range of
+          that array, and all of them fall back to a whole-array ``-hold_jid`` (EPAD, 2026-10-01: tract QC
+          fragments waited for the slowest TRACULA session of the cohort).
+        * Sideways, through a consumer with several inputs. The consumer is cut wherever ANY of its inputs is cut,
+          for example because that input's own upstream only ran for part of the cohort. An input that nothing else
+          cuts would stay one wide array and the consumer would hold on all of it. ``_upstream_signature`` of the
+          consumer carries that information back to every input.
         """
         if job in memo:
             return memo[job]
@@ -838,9 +846,25 @@ class Executor(RemoteExecutor):
                     for dep_job in self.workflow.dag.dependencies.get(down_job, {})
                     if self._will_be_submitted(dep_job)
                 ),
-                self._downstream_signature(down_job, memo),
+                self._upstream_signature(down_job, upstream_memo),
+                self._downstream_signature(down_job, memo, upstream_memo),
             )
             for down_job in self.workflow.dag.depending.get(job, {})
+        )
+        memo[job] = signature
+        return signature
+
+    def _upstream_signature(self, job, memo: dict) -> frozenset:
+        """The shape of everything ``job`` will wait on: its submitted inputs by rule, and theirs in turn."""
+        if job in memo:
+            return memo[job]
+        signature = frozenset(
+            (
+                getattr(getattr(dep_job, "rule", None), "name", None),
+                self._upstream_signature(dep_job, memo),
+            )
+            for dep_job in self.workflow.dag.dependencies.get(job, {})
+            if self._will_be_submitted(dep_job)
         )
         memo[job] = signature
         return signature
