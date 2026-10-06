@@ -672,3 +672,78 @@ def test_dependency_already_satisfied_for_one_subject_must_not_block_whole_array
         assert hold_ad, (sub_start, sub_end)
         assert_sge_would_accept(sim, sub_start, sub_end, hold_ad, hold_jid)
         assert_no_dependency_dropped(sim, "metrics_gif", sub_start, sub_end, hold_ad, hold_jid)
+
+
+# --------------------------------------------------------------------------- #
+# Fragmentation that starts two rules further down the chain
+# --------------------------------------------------------------------------- #
+def test_fragmentation_two_steps_downstream_still_splits_the_root():
+    """Regression test for the EPAD run of 2026-10-01 (TRACULA -> tract QC -> metrics):
+    the tract QC fragments (1-2, 3, 4, 5-6, 7-34, ...) all waited on the WHOLE TRACULA array, i.e. on its slowest
+    session, although each fragment's own TRACULA tasks had long finished.
+
+    ``root`` (TRACULA) is consumed only by ``mid`` (tract QC), and every subject's consumer looks the same from
+    there, so ``root`` stays one wide array. ``mid`` is then cut into fragments, because ``sink`` (metrics) has a
+    different set of upstream rules for different subjects (``other`` is an extra input needed only by
+    subjects 3-6). Each ``mid`` fragment is a sub-range of the wide ``root`` array, SGE rejects ``-hold_jid_ad``
+    for it, and the plugin falls back to a whole-array ``-hold_jid``.
+
+    The split must carry back through the whole chain: ``root`` has to be cut at the same boundaries as ``mid``, so
+    every ``mid`` fragment finds a ``root`` array with exactly its range and keeps a per-task hold.
+    """
+    rule_deps = {
+        "root": [],
+        "other": [],
+        "mid": ["root"],
+        "sink": ["mid", "other"],
+    }
+    subjects = [f"sub{i:02d}" for i in range(1, 9)]
+    alls = set(subjects)
+    needed = {
+        "root": set(alls),                                          # 1-8, one wide array unless split
+        "other": {"sub03", "sub04", "sub05", "sub06"},              # only 3-6 have this extra input
+        "mid": set(alls),                                           # 1-8
+        "sink": set(alls),                                          # 1-8, upstreams differ by subject
+    }
+    sim = Simulator(subjects, rule_deps, needed)
+    for rule in ("root", "other"):
+        sim.submit_rule(rule)
+    mid = sim.submit_rule("mid")
+
+    assert len(mid) >= 2, "mid should have been cut into fragments by sink's differing upstream sets"
+    for sub_start, sub_end, hold_ad, hold_jid in mid:
+        assert hold_ad is not None, (
+            f"mid {sub_start}-{sub_end} fell back to a whole-array hold on root ({hold_jid}): it would wait for "
+            f"the slowest root task of the entire cohort instead of its own"
+        )
+        assert hold_jid == []
+        assert_sge_would_accept(sim, sub_start, sub_end, hold_ad, hold_jid)
+        assert_no_dependency_dropped(sim, "mid", sub_start, sub_end, hold_ad, hold_jid)
+
+
+def test_fragmentation_three_steps_downstream_reaches_the_root():
+    """Same as above, one rule deeper: root -> mid_a -> mid_b -> sink, with the cut starting at sink."""
+    rule_deps = {
+        "root": [],
+        "other": [],
+        "mid_a": ["root"],
+        "mid_b": ["mid_a"],
+        "sink": ["mid_b", "other"],
+    }
+    subjects = [f"sub{i:02d}" for i in range(1, 9)]
+    alls = set(subjects)
+    needed = {
+        "root": set(alls),
+        "other": {"sub03", "sub04", "sub05", "sub06"},
+        "mid_a": set(alls),
+        "mid_b": set(alls),
+        "sink": set(alls),
+    }
+    sim = Simulator(subjects, rule_deps, needed)
+    for rule in ("root", "other"):
+        sim.submit_rule(rule)
+    for rule in ("mid_a", "mid_b"):
+        for sub_start, sub_end, hold_ad, hold_jid in sim.submit_rule(rule):
+            assert hold_ad is not None and hold_jid == [], (rule, sub_start, sub_end, hold_jid)
+            assert_sge_would_accept(sim, sub_start, sub_end, hold_ad, hold_jid)
+            assert_no_dependency_dropped(sim, rule, sub_start, sub_end, hold_ad, hold_jid)
