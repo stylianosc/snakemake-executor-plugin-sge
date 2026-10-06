@@ -771,6 +771,7 @@ class Executor(RemoteExecutor):
         splits where a real need-set boundary exists.
         """
         result: List[Tuple[int, int, List[int]]] = []
+        signature_memo: dict = {}
         for (_, _, idxs) in contiguous_ranges:
             current_key: Optional[frozenset] = None
             current_run: List[int] = []
@@ -802,17 +803,7 @@ class Executor(RemoteExecutor):
                 # every downstream fragment fell back to a whole-array hold
                 # (EPAD metrics_gif, 2026-09-30: 53 sessions waited on the one
                 # slowest TRACULA session).
-                key = frozenset(
-                    (
-                        getattr(getattr(down_job, "rule", None), "name", None),
-                        frozenset(
-                            getattr(getattr(dep_job, "rule", None), "name", None)
-                            for dep_job in self.workflow.dag.dependencies.get(down_job, {})
-                            if self._will_be_submitted(dep_job)
-                        ),
-                    )
-                    for down_job in self.workflow.dag.depending.get(job, {})
-                )
+                key = self._downstream_signature(job, signature_memo)
                 if key != current_key:
                     if current_run:
                         result.append((current_run[0], current_run[-1], current_run))
@@ -823,6 +814,36 @@ class Executor(RemoteExecutor):
             if current_run:
                 result.append((current_run[0], current_run[-1], current_run))
         return result
+
+    def _downstream_signature(self, job, memo: dict) -> frozenset:
+        """What every consumer of ``job``, and every consumer of those, will need from this subject.
+
+        One element per direct consumer: ``(rule name, rules that consumer will wait on, the consumer's own
+        signature)``. Only dependencies that will actually be submitted count (see ``_will_be_submitted``).
+
+        The signature is recursive on purpose. A downstream array is cut into fragments wherever ITS consumers
+        differ, and each fragment can only use a per-task ``-hold_jid_ad`` on an upstream array with exactly the
+        same range. If an upstream rule looked only at its direct consumers, a fragmentation that starts two or
+        more rules further down would never reach it: the upstream stays one wide array, every fragment of the
+        rule below it is a sub-range of that array, and all of them fall back to a whole-array ``-hold_jid``
+        (EPAD, 2026-10-01: tract QC fragments waited for the slowest TRACULA session of the cohort).
+        """
+        if job in memo:
+            return memo[job]
+        signature = frozenset(
+            (
+                getattr(getattr(down_job, "rule", None), "name", None),
+                frozenset(
+                    getattr(getattr(dep_job, "rule", None), "name", None)
+                    for dep_job in self.workflow.dag.dependencies.get(down_job, {})
+                    if self._will_be_submitted(dep_job)
+                ),
+                self._downstream_signature(down_job, memo),
+            )
+            for down_job in self.workflow.dag.depending.get(job, {})
+        )
+        memo[job] = signature
+        return signature
 
     def _will_be_submitted(self, job) -> bool:
         """False for a job that is in the DAG but already satisfied (its output
