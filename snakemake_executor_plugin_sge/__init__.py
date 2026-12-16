@@ -535,7 +535,6 @@ class Executor(RemoteExecutor):
         "mem_mb",
         "mem_mb_per_cpu",
         "runtime",
-        "threads",
         "sge_queue",
         "sge_project",
         "sge_pe",
@@ -555,6 +554,10 @@ class Executor(RemoteExecutor):
             return
         first = jobs[0]
         differing: dict = {}
+        # Threads are job.threads, not a resource, so compare them separately.
+        thread_counts = {int(j.threads) for j in jobs}
+        if len(thread_counts) > 1:
+            differing["threads"] = {repr(t) for t in thread_counts}
         for key in self._ARRAY_RESOURCE_KEYS:
             ref = first.resources.get(key)
             for j in jobs[1:]:

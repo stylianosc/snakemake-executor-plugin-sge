@@ -18,8 +18,12 @@ class FakeResources:
         return self._d.get(key, default)
 
 class FakeJob:
+    """Shaped like a real Snakemake job: a rule's `threads:` is the job's
+    .threads attribute (JobExecutorInterface.threads) and is NOT one of its
+    .resources, which hold mem_mb, runtime, sge_pe and the like."""
     def __init__(self, **kw):
         self.name = kw.pop("name", "test_rule")
+        self.threads = kw.pop("threads", 1)
         self.resources = FakeResources(**kw)
     def is_group(self): return False
 
@@ -169,6 +173,20 @@ def test_pe_multithreaded():
     s = FakeSettings(); s.pe = "smp"
     cmd = get_submit_command(FakeJob(threads=8), PARAMS, s, "/s.sh", "1-1")
     assert "-pe smp 8" in cmd
+
+def test_rule_threads_with_per_rule_pe():
+    # Regression (0.6.31): a rule with `threads: 4` and resources sge_pe="smp"
+    # was submitted with "-pe smp 1", because the thread count was read from
+    # job.resources, where Snakemake never puts it.
+    cmd = get_submit_command(FakeJob(threads=4, sge_pe="smp", mem_mb=12288),
+                             PARAMS, FakeSettings(), "/s.sh", "1-20")
+    assert "-pe smp 4" in cmd
+    assert "-pe smp 1" not in cmd
+    assert "h_vmem=3G" in cmd  # 12 GB divided over the 4 slots
+
+def test_single_thread_with_pe_requests_one_slot():
+    cmd = get_submit_command(FakeJob(sge_pe="gpu"), PARAMS, FakeSettings(), "/s.sh", "1-1")
+    assert "-pe gpu 1" in cmd
 
 def test_no_pe_multithreaded_falls_back_to_slots():
     cmd = get_submit_command(FakeJob(threads=4), PARAMS, FakeSettings(), "/s.sh", "1-1")

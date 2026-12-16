@@ -362,7 +362,9 @@ def get_submit_command(
         call += f" -P {_safe(project)}"
 
     # ── parallel environment / threads ────────────────────────────────
-    threads = int(job.resources.get("threads", 1))
+    # A rule's `threads:` is job.threads (JobExecutorInterface), never a key
+    # of job.resources; reading it from resources always gave 1 (<= 0.6.31).
+    threads = max(1, int(job.threads))
     pe = job.resources.get("sge_pe") or getattr(settings, "pe", None)
     if threads > 1:
         if pe:
